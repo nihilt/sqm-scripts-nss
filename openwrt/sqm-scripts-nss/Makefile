@@ -29,8 +29,14 @@ define Build/Prepare
 endef
 
 define Package/sqm-scripts-nss/install
-        $(INSTALL_DIR) $(1)
-				$(CP) $(PKG_BUILD_DIR)/files/* $(1)/
+	$(INSTALL_DIR) $(1)/usr/lib/sqm
+	$(INSTALL_DATA) $(PKG_BUILD_DIR)/files/usr/lib/sqm/nss-rk.qos \
+		$(PKG_BUILD_DIR)/files/usr/lib/sqm/nss-rk.qos.help \
+		$(1)/usr/lib/sqm/
+
+	$(INSTALL_DIR) $(1)/etc/hotplug.d/iface
+	$(INSTALL_BIN) $(PKG_BUILD_DIR)/files/etc/hotplug.d/iface/12-sqm-nss \
+		$(1)/etc/hotplug.d/iface/
 endef
  
 $(eval $(call BuildPackage,sqm-scripts-nss))
