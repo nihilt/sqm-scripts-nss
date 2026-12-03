@@ -51,7 +51,7 @@ The builds include SQM. Check which script version is installed:
 
     head -3 /usr/lib/sqm/nss-rk.qos
 
-The options in this README need `nss-rk.qos` version `20261120.2-dscp` or later. If your build has an older one, update it by hand as described next.
+The options in this README need `nss-rk.qos` version `20261202.1-dscp` or later (`nss_ifb_mtu` is the newest one; the DSCP options need `20261120.2-dscp`). If your build has an older one, update it by hand as described next.
 
 ### By hand
 
@@ -120,8 +120,25 @@ A start is all-or-nothing: when a step fails, everything installed so far is rem
 | `nss_start_attempts` | `3` | start attempts before giving up |
 | `nss_keep_ifb` | `1` on kernels 5.10 and 6.18, else `0` | `1`: leave `nssifb` in place on stop and restart; `0`: delete it on stop and create it again on start |
 | `nss_reload_autorate` | `1` | `1`: after every successful start ask a running sqm-autorate to reload and apply its rates and burst again. It never starts autorate. `0`: leave it alone |
+| `nss_ifb_mtu` | `auto` | `auto`: on every start set the MTU of `nssifb` to the MTU of the shaped eth device, so the download shaper is planned for the same packet size as the upload one. `keep`: leave `nssifb` as it is |
 
 About `nss_keep_ifb`: on 5.10 deleting `nssifb` is known to crash the kernel now and then. On 5.15 the ingress qdisc only works the first time it is attached, so the interface has to be recreated. On 6.18, 20 restarts in a row on an R7800 neither crashed nor stopped the download shaper from counting, so it is kept. Other kernels are unverified and get the recreate behaviour. The option overrides the default.
+
+### MTU and jumbo frames
+
+The packet size the shaper plans for comes from the MTU of the device it is attached to, plus 18 bytes of overhead (`overhead`). It sets the `mtu` of the `nsstbl` root, the burst (always a whole number of packets, never less than one) and the `quantum` and `limit` of the leaves. Nothing has to be configured for this:
+
+* **Upload** reads the MTU of the eth device (`eth0`). On DSA the kernel raises it to the largest MTU of the user ports plus 4 bytes for the switch tag, so `option mtu '1500'` on the WAN gives 1504 on `eth0`, a WAN with 1508 (PPPoE without losing 8 bytes, RFC 4638) gives 1512, and a jumbo WAN gives its MTU plus 4. An MTU the driver cannot take is refused by the kernel and the old one stays.
+* **Download** is attached to `nssifb`, a virtual device that always starts with an MTU of 1500, whatever the WAN does. With `nss_ifb_mtu 'auto'` the script copies the MTU of the eth device to `nssifb` before it attaches the download shaper, so both directions use the same packet size. This is also what makes a WAN with an MTU other than 1500 work: without it the download shaper would be planned for packets smaller than the ones that arrive.
+* sqm-autorate reads the MTU of `eth0` and `nssifb` before every `tc` call, so it follows without any change.
+
+The MTU is read when SQM starts. After you change the MTU of the WAN (or of any port that raises the MTU of `eth0`), restart SQM:
+
+    /etc/init.d/sqm restart
+
+On a DSA build with a WAN of 1500 (`eth0` has 1504) the only change from earlier versions is the download side: `nssifb` becomes 1504 and the shaper plans for 1522 bytes instead of 1518, the same as the upload side. Where `eth0` has 1500 nothing changes. Set `nss_ifb_mtu 'keep'` to get the old numbers back.
+
+The script reads the MTU of the devices; it does not probe the path. A provider that gives you less than your device MTU is a job for the WAN settings (`option mtu` on the interface, or the PPPoE MTU), not for SQM. Jumbo frames need the whole path to agree: the provider, the WAN port and the LAN devices that should use them.
 
 If hotplug starts the script while a complete NSS shaper is already installed, the script leaves it alone: the shaper lives in hardware and does not care about `ifup`, while bouncing `nssifb` in quick succession can crash the router.
 
@@ -212,6 +229,13 @@ or `uci add_list sqm.<section>.nss_dscp_match='high udp dport 3478'`, or a singl
     logread -e SQM | tail          # "DSCP classes: out via wan, high (11:) DSCP ..., 1 static rule(s) first"
     tc -s qdisc show dev eth0      # bytes sent per class: 11: high, 12: normal, 13: bulk
     nft list table inet nss_dscp   # every rule has a counter
+
+To see which packet size the shapers were planned for:
+
+    ip link show eth0 | grep -o 'mtu [0-9]*'
+    ip link show nssifb | grep -o 'mtu [0-9]*'     # the same number with nss_ifb_mtu auto
+    tc qdisc show dev eth0 | grep nsstbl           # "mtu 1522b" for a device MTU of 1504
+    logread -e SQM | grep -E 'MTU|mtu'
 
 With the classes on, `tc qdisc show dev eth0` lists the root, the scheduler and the three leaves (output of an R7800 shaped to 80 Mbit/s):
 
@@ -326,7 +350,7 @@ Rules were set one at a time, with the upload limit at 80 Mbit/s:
 
 Without any static rule, a WhatsApp call over Wi-Fi was already steered into the high class by the DSCP rules: `11:` went from 45 to 1176 packets (about 210 KB) during the call.
 
-* **Not tested on the router:** IPv6 rules (only checked for syntax), PPPoE, and static rules for `esp`, `gre` and `sctp`.
+* **Not tested on the router:** IPv6 rules (only checked for syntax), PPPoE, static rules for `esp`, `gre` and `sctp`, and the MTU handling with an MTU other than the default (checked against stubbed `tc` and `ip` only: the commands and the order they run in, not what the NSS firmware does with large frames).
 
 ## Limitations
 
@@ -336,6 +360,8 @@ Without any static rule, a WhatsApp call over Wi-Fi was already steered into the
 * Link layer compensation (the `linklayer` family of options) has no effect.
 * The class of a flow is fixed from its first packets; a flow running when SQM starts stays in the normal class.
 * The shaper works on the eth device that carries the WAN traffic (`eth0` on the R7800): use it as the interface, not a user port such as `wan`.
+* The MTU is read when SQM starts; restart SQM after changing it. The script does not probe the path MTU.
+* Jumbo frames (an MTU above 1500) are not tested on the router; see [What has been tested](#what-has-been-tested).
 
 ## License
 
