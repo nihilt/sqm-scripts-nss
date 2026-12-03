@@ -1,6 +1,6 @@
 ###############################################################################
 # nss-rk.qos (HW accelerated simple traffic shaper for Qualcomm NSS)
-# version 20261120.2-dscp
+# version 20261202.1-dscp
 #
 # sqm-scripts queue script that shapes with the NSS offloaded nsstbl (token
 # bucket) + nssfq_codel (fq_codel) qdiscs, so shaped traffic stays on the NSS
@@ -45,6 +45,11 @@
 #     default, see below), optionally steered by static rules on ports,
 #     addresses and protocols (nss_dscp_match). With them off this script builds
 #     exactly the same shaper as before.
+#   * The download shaper is planned for the same packet size as the upload one:
+#     nssifb, which keeps an MTU of 1500 whatever the WAN port does, is set to the
+#     MTU of the eth device before the shaper is attached (nss_ifb_mtu, see
+#     below). Matters when the WAN MTU is not 1500: PPPoE with 1508 (RFC 4638)
+#     or jumbo frames.
 #
 # Optional options in the sqm queue section (/etc/config/sqm), all optional:
 #
@@ -68,6 +73,20 @@
 #                                        values). Does nothing when autorate
 #                                        is not installed or not running and
 #                                        never starts it. 0: do not touch it.
+#   option nss_ifb_mtu         'auto'    MTU of nssifb, the download device.
+#                                          auto: set it to the MTU of the eth
+#                                                device that is shaped, on every
+#                                                start
+#                                          keep: leave it as it is
+#                                        The upload shaper is planned from the MTU
+#                                        of the eth device and the download shaper
+#                                        from the MTU of nssifb (device MTU plus
+#                                        the 18 bytes of overhead, see nss_mtu), so
+#                                        with auto both use the same packet size.
+#                                        The MTU is read when SQM starts: after you
+#                                        change the MTU of the WAN, restart SQM.
+#                                        sqm-autorate plans the download side from
+#                                        the MTU of nssifb too and so follows.
 #
 # DSCP classes (upload only; download is unchanged). Off by default.
 #
@@ -715,6 +734,7 @@ nss_init_config() {
     nss_opt NSS_WAN_REQUIRED   nss_wan_required   0
     nss_opt NSS_START_ATTEMPTS nss_start_attempts 3
     nss_opt NSS_RELOAD_AUTORATE nss_reload_autorate 1
+    nss_opt NSS_IFB_MTU        nss_ifb_mtu        auto
     nss_apply_keep_ifb
 
     nss_is_uint "${NSS_WAIT_TIMEOUT}"   || NSS_WAIT_TIMEOUT=30
@@ -725,6 +745,11 @@ nss_init_config() {
         0|1) ;;
         *) sqm_warn "nss_reload_autorate '${NSS_RELOAD_AUTORATE}' is not 0 or 1, using the default (1)"
            NSS_RELOAD_AUTORATE=1 ;;
+    esac
+    case "${NSS_IFB_MTU}" in
+        auto|keep) ;;
+        *) sqm_warn "nss_ifb_mtu '${NSS_IFB_MTU}' is not auto or keep, using auto"
+           NSS_IFB_MTU=auto ;;
     esac
     [ "${NSS_START_ATTEMPTS}" -ge 1 ]   || NSS_START_ATTEMPTS=1
     if [ -n "${ROOT_BURST_UP}" ] && { ! nss_is_uint "${ROOT_BURST_UP}" || [ "${ROOT_BURST_UP}" -eq 0 ]; }; then
@@ -1030,11 +1055,19 @@ add_nss_classes() {
     return 0
 }
 
+# MTU of device $1 as the kernel reports it; rc 1 and no output when it cannot be read
+nss_dev_mtu() {
+    local m
+    m=$(cat "${SYSFS}/class/net/$1/mtu" 2>/dev/null)
+    nss_is_uint "${m}" || return 1
+    [ "${m}" -gt 0 ] || return 1
+    echo "${m}"
+}
+
 # MTU of $1 as seen by the NSS shaper (device mtu + ethernet/NSS overhead)
 nss_mtu() {
     local m ov
-    m=$(cat "${SYSFS}/class/net/$1/mtu" 2>/dev/null)
-    if ! nss_is_uint "${m}" || [ "${m}" -eq 0 ]; then
+    if ! m=$(nss_dev_mtu "$1"); then
         sqm_warn "cannot read the MTU of $1, assuming 1500"
         m=1500
     fi
@@ -1046,12 +1079,56 @@ nss_mtu() {
     echo $(( m + ov ))
 }
 
+# nssifb is a virtual device: it keeps the default MTU of 1500 whatever the MTU of
+# the WAN port is. The NSS qdiscs read the MTU of their device (nssfq_codel when it
+# is attached) and nsstbl is given an mtu and a burst from it, so for a WAN with a
+# larger MTU (PPPoE with 1508, jumbo frames) the download shaper would be planned
+# for packets smaller than the ones that arrive. With nss_ifb_mtu auto nssifb gets
+# the MTU of the shaped eth device before the download shaper is attached; keep
+# leaves it alone. Never fails the start: when the MTU cannot be set the shaper is
+# planned for the MTU nssifb has.
+nss_ifb_sync_mtu() {
+    local want cur
+
+    if [ "${NSS_IFB_MTU:-auto}" = keep ]; then
+        sqm_debug "nss_ifb_sync_mtu: nss_ifb_mtu is keep, ${NSS_IFB} stays as it is"
+        return 0
+    fi
+    if ! want=$(nss_dev_mtu "${NSS_DEV}"); then
+        sqm_warn "cannot read the MTU of ${NSS_DEV}, leaving the MTU of ${NSS_IFB} as it is"
+        return 0
+    fi
+    # nssifb is only ever given a plausible MTU
+    if [ "${want}" -lt 68 ] || [ "${want}" -gt 65535 ]; then
+        sqm_warn "the MTU of ${NSS_DEV} (${want}) is not between 68 and 65535, leaving the MTU of ${NSS_IFB} as it is"
+        return 0
+    fi
+    cur=$(nss_dev_mtu "${NSS_IFB}") || cur=
+    if [ "${cur}" = "${want}" ]; then
+        sqm_debug "nss_ifb_sync_mtu: ${NSS_IFB} has MTU ${cur} already"
+        return 0
+    fi
+
+    # no shaper on the device while its MTU changes
+    SILENT=1 $TC qdisc del dev "${NSS_IFB}" root
+    if $IP link set dev "${NSS_IFB}" mtu "${want}"; then
+        sqm_log "${NSS_IFB} MTU ${cur:-unknown} -> ${want}, the MTU of ${NSS_DEV}: the download shaper is planned for the same packet size as the upload one"
+    else
+        sqm_warn "could not set the MTU of ${NSS_IFB} to ${want}; the download shaper is planned for its MTU ${cur:-1500}"
+    fi
+    return 0
+}
+
 # nss_shape_dev DEV SPEED TARGET LIMIT(or empty) OPTS BURST_BYTES(or empty) BURST_US [CLASSES 0|1]
 nss_shape_dev() {
     local dev="$1" speed="$2" target="$3" limit="$4" opts="$5" rburst="$6" burst_us="$7" classes="${8:-0}"
     local mtu info= sched built=
 
     mtu=$(nss_mtu "${dev}")
+    NSS_LAST_OV=${OVERHEAD:-0}
+    nss_is_uint "${NSS_LAST_OV}" || NSS_LAST_OV=0
+    [ "${NSS_LAST_OV}" -eq 0 ] && NSS_LAST_OV=18
+    NSS_LAST_DEVMTU=$(( mtu - NSS_LAST_OV ))
     [ -z "${limit}" ] && limit=$(calc_limit "${speed}" "${mtu}" "${MAXQLIMIT_MS}")
 
     # idempotent: drop whatever is left from an earlier run
@@ -1082,7 +1159,7 @@ nss_shape_dev() {
     else
         add_nssfq_codel "${dev}" "${speed}" "${target}" "${limit}" "${mtu}" "${opts}" || return 1
     fi
-    sqm_log "NSS shaper on ${dev}: ${speed} kbit/s, burst ${NSS_LAST_BURST} bytes, mtu ${mtu}${info}"
+    sqm_log "NSS shaper on ${dev}: ${speed} kbit/s, burst ${NSS_LAST_BURST} bytes, mtu ${mtu} (device MTU ${NSS_LAST_DEVMTU} + overhead ${NSS_LAST_OV})${info}"
     return 0
 }
 
@@ -1095,6 +1172,7 @@ nss_egress() {
 
 nss_ingress() {
     [ -z "${ITARGET}" ] && ITARGET="5ms"
+    nss_ifb_sync_mtu
     nss_shape_dev "${NSS_IFB}" "${DOWNLINK}" "${ITARGET}" "${ILIMIT}" "${IQDISC_OPTS}" \
         "${ROOT_BURST_DOWN}" "${ISHAPER_BURST_DUR_US}" || { sqm_error "ingress: failed to set up the NSS shaper on ${NSS_IFB}"; return 1; }
 
